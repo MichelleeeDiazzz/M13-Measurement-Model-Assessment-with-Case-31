@@ -1,0 +1,331 @@
+---
+title: "Case 31: Measurement Model Assessment"
+subtitle: "Employees Federal Credit Union"
+author: "Michelle Diaz"
+date: today
+format:
+  html:
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 3
+    number-sections: true
+    smooth-scroll: true
+    embed-resources: true
+    code-fold: true
+    code-tools: true
+    output-file: index.html
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Purpose and Case Context
+
+This report assesses the measurement model for Case 31, a survey of Employees Federal Credit Union members about its employees and its management and operations. I use a confirmatory factor analysis (CFA) in R with the lavaan package to test two constructs that are each measured with several survey items:
+
+- **Employee proficiencies**, measured by Q3 to Q6.
+- **Operational effectiveness**, measured by Q9r, Q10, Q11, Q12, and Q31 to Q34.
+
+CFA evaluates the measurement model only. It does not test the substantive hypotheses in the Case 31 table, and nothing here should be read as causal.
+
+# Learning Notes: CFA and Measurement Models
+
+- **Latent variable:** a construct that cannot be observed directly, such as employee proficiencies. It is inferred from several survey items.
+- **Indicator:** a survey item that measures a latent variable.
+- **Factor loading:** how strongly an indicator is tied to its factor. Standardized loadings of .70 or higher are strong, .50 is the usual minimum, and below .40 is very weak (Hair et al. 2019; Byrne 2016).
+- **Identification:** a model is identified when there is enough information (variances and covariances of the items) to estimate every free parameter. Degrees of freedom above zero means it is over-identified, which lets us test fit.
+- **Fit indices:** chi-square tests whether the model reproduces the observed covariances. Common targets are CFI and TLI of .90 or higher, RMSEA of .08 or lower, and SRMR of .08 or lower. No single index decides the result (Hu and Bentler 1999).
+- **Composite reliability (CR) and average variance extracted (AVE):** CR should be at least .70 and AVE at least .50 for convergent validity.
+- **Discriminant validity:** two factors should be empirically distinguishable. A very high factor correlation works against it.
+
+# Case 31 Constructs and Indicators
+
+| Construct | Items | Role |
+|---|---|---|
+| Employee proficiencies | Q3, Q4, Q5, Q6 | Latent factor, 5-point agreement items |
+| Operational effectiveness | Q9r, Q10, Q11, Q12, Q31, Q32, Q33, Q34 | Latent factor, mixed response formats |
+
+The other Case 31 variables are single items, so they are not latent factors. A latent factor needs several indicators to separate shared variance from item-specific error, and a single item cannot do that.
+
+The operational items come in different formats: Q9 is about how often members receive a statement, Q10 rates statement accuracy from excellent to poor, Q11 is a yes or no item, Q12 has three response categories, and Q31 to Q34 are agreement items. This matters later in the analysis.
+
+# Data Preparation and Reverse Coding
+
+## Import and inspection
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(haven)
+library(lavaan)
+library(gt)
+
+d_raw <- read_sav("Case 31 Data_efcu_1_MD_cleaned.sav")
+
+nrow(d_raw)
+```
+
+The data file has 128 members. The item names are lowercase in the file (q3, q4, and so on), so I use those names in the code.
+
+```{r}
+#| label: items
+items_orig <- c("q3","q4","q5","q6","q9","q10","q11","q12","q31","q32","q33","q34")
+
+d_raw |>
+  select(all_of(items_orig)) |>
+  summarise(across(everything(), \(x) class(x)[1])) |>
+  pivot_longer(everything(), names_to = "item", values_to = "type") |>
+  gt()
+```
+
+## Missing values
+
+```{r}
+#| label: missing
+d_raw |>
+  select(all_of(items_orig)) |>
+  summarise(across(everything(), \(x) sum(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "item", values_to = "missing") |>
+  gt()
+```
+
+There are no missing values on any of the twelve items. I still estimate the model with full information maximum likelihood (`missing = "fiml"`), which uses all available data and would handle any missing cases without dropping them. With no missing data it gives the same results as listwise deletion. I use the robust estimator `MLR` because the items are skewed and not strictly continuous.
+
+## Reverse coding
+
+```{r}
+#| label: recode
+d <- d_raw |>
+  mutate(across(all_of(items_orig), as.numeric),
+         # Reverse-coded Q9: originally 3 or 4 in this file, so 6 - q9
+         q9r  = 6 - q9,
+         # Alternative-model items, flipped so that higher = more favorable
+         q10r = 5 - q10,
+         q11r = 3 - q11,
+         q12r = 4 - q12)
+```
+
+**Q9 (original coding and recode).** Q9 asks how often members receive a financial statement. The analysis table lists the variable as Q9r (reverse-coded), but it was not in the cleaned file, so I created it with `q9r = 6 - q9`. Verification: in the data, Q9 takes the values 3 and 4, and the recode maps them to 3 and 2.
+
+```{r}
+#| label: q9-check
+table(original_q9 = d$q9, recoded_q9r = d$q9r)
+```
+
+The recode turns 3 into 3 and 4 into 2, which matches the instructor's Q9r values (2 and 3) and reverses the direction. The final item name used in the model is **q9r**.
+
+**Q10, Q11, Q12 (direction of coding).** These three items are coded so that a lower number is the more favorable answer: for Q10, 1 is excellent and 4 is poor, and for Q11, 1 is yes. Q12's negative loading in the first model shows it runs in the same direction. Q9r and Q31 to Q34 run the other way, where a higher number is more favorable. I did not recode these in the main model. I created flipped versions (q10r, q11r, q12r) only for an explicitly labeled alternative model later in this report.
+
+```{r}
+#| label: flip-check
+list(q10 = table(q10 = d$q10, q10r = d$q10r),
+     q11 = table(q11 = d$q11, q11r = d$q11r),
+     q12 = table(q12 = d$q12, q12r = d$q12r))
+```
+
+## Descriptive statistics and distributions
+
+```{r}
+#| label: tbl-descriptives
+#| tbl-cap: "Descriptive statistics for the CFA indicators"
+cfa_items <- c("q3","q4","q5","q6","q9r","q10","q11","q12","q31","q32","q33","q34")
+
+psych::describe(d[cfa_items])[, c("n","mean","sd","min","max","skew")] |>
+  round(2) |>
+  rownames_to_column("item") |>
+  gt()
+```
+
+```{r}
+#| label: tbl-distributions
+#| tbl-cap: "Response distributions for the operational items with different formats"
+bind_rows(
+  d |> count(item = "q9r", value = q9r),
+  d |> count(item = "q10", value = q10),
+  d |> count(item = "q11", value = q11),
+  d |> count(item = "q12", value = q12)
+) |>
+  mutate(percent = round(100 * n / nrow(d), 1)) |>
+  gt()
+```
+
+Employee items (Q3 to Q6) have means of about 4.1 to 4.4 on a 5-point scale, so members rate employees favorably. The operational items are much less uniform. Q11 has almost no variation (125 of 128 members answered yes, 97.7%), and Q9r takes only two values. Items with so little variance carry little information about differences between members, and this foreshadows the weak loadings below.
+
+# Hypothesized Measurement Model
+
+```{r}
+#| label: model
+measurement_model <- '
+  Employee_Proficiencies    =~ q3 + q4 + q5 + q6
+  Operational_Effectiveness =~ q9r + q10 + q11 + q12 + q31 + q32 + q33 + q34
+'
+```
+
+**Which indicators measure each construct.** Q3 to Q6 measure employee proficiencies. The eight operational items measure operational effectiveness.
+
+**Distinct but related.** Members who see employees as proficient may also tend to see the credit union's operations favorably, so the two factors should be related. But they describe different things, how employees perform versus how the credit union is run, so they should not be the same factor.
+
+**Identification.** There are 12 indicators, so the data supply 12 × 13 / 2 = 78 unique variances and covariances. The model estimates 25 free parameters: 10 free loadings (lavaan fixes the first loading of each factor to 1 to set the factor's scale), 2 factor variances, 1 factor covariance, and 12 residual variances. That leaves 78 − 25 = **53 degrees of freedom**, so the model is over-identified and testable. Each factor also has at least three indicators.
+
+**Single-item constructs.** Most other Case 31 variables are single items. They are treated as observed variables, not latent factors, because one item cannot be separated into true score and error.
+
+# R/lavaan Analysis
+
+```{r}
+#| label: fit-main
+fit <- cfa(measurement_model, data = d, estimator = "MLR", missing = "fiml")
+```
+
+lavaan gave a warning that the variance-covariance matrix of the estimates is not positive definite, which can signal an identification or scaling problem. The model is identified on paper (53 degrees of freedom), so the likely cause is the weakly informative items, especially Q11, whose near-zero variance leaves little to estimate. I treat this as a warning about the quality of the operational factor and return to it in the conclusion.
+
+# CFA Results
+
+## Model identification
+
+The model is over-identified with 53 degrees of freedom, as described above.
+
+## Model fit
+
+```{r}
+#| label: tbl-fit
+#| tbl-cap: "Model fit: original model"
+fm <- c("chisq","df","pvalue","cfi","tli","rmsea","rmsea.ci.lower","rmsea.ci.upper","srmr")
+
+fitMeasures(fit, fm) |>
+  round(3) |>
+  enframe(name = "measure", value = "value") |>
+  gt()
+```
+
+The two-factor model does not fit well. Chi-square is significant (χ²(53) = 126.85, p < .001). CFI (.82) and TLI (.77) fall below the .90 cutoff, and RMSEA (.104, 90% CI .081 to .128) is above the .08 limit, with the whole interval above it. SRMR (.081) sits right at the limit, so it does not rescue the fit.
+
+## Standardized loadings
+
+```{r}
+#| label: tbl-loadings
+#| tbl-cap: "Standardized factor loadings and the factor correlation"
+std <- standardizedSolution(fit)
+
+std |>
+  filter(op == "=~" | (op == "~~" & lhs != rhs)) |>
+  transmute(factor = lhs, item = rhs, op,
+            loading = round(est.std, 3), se = round(se, 3),
+            z = round(z, 2), p = round(pvalue, 3),
+            ci_low = round(ci.lower, 3), ci_high = round(ci.upper, 3)) |>
+  gt()
+```
+
+The employee items load strongly and significantly (.74 to .91), so they are good indicators of their factor. The operational items are weak. Their loadings range from .24 to .58 in size, and only Q32 (.58) and Q33 (.46) are in the .40 range or higher. Q9r, Q11, and Q34 are not significant at the .05 level. Under the course guidelines, most of these fall in the very weak range (below .40).
+
+Q10, Q11, and Q12 load **negatively** (-.43, -.31, -.30). This is a coding-direction result, not an unfavorable attitude. Those three items are coded so that a lower number is the more favorable answer, while the other operational items run in the opposite direction, so a member who answered favorably on Q10 to Q12 gets a low number on those items and a high number on Q31 to Q34.
+
+## Reliability and convergent validity
+
+```{r}
+#| label: tbl-cr-ave
+#| tbl-cap: "Composite reliability (CR) and average variance extracted (AVE), original model"
+std |>
+  filter(op == "=~") |>
+  group_by(factor = lhs) |>
+  summarise(AVE = round(mean(est.std^2), 2),
+            CR  = round(sum(abs(est.std))^2 /
+                        (sum(abs(est.std))^2 + sum(1 - est.std^2)), 2)) |>
+  gt()
+```
+
+**Employee proficiencies:** CR = .87 and AVE = .64, both above their cutoffs, and every loading is strong and significant. The four items are consistent with one clear construct, so convergent validity is supported.
+
+**Operational effectiveness:** The CR in the table uses the size of the loadings, so that the negative signs on Q10 to Q12 do not cancel the positive ones. Even so, CR is about .55 (below .70) and AVE is only .14 (far below .50). The operational factor explains only about 14% of the variance in its items, so the eight items do not converge on one clear construct. This does not meet the criteria.
+
+## Discriminant validity
+
+The two factors correlate at .70, and the 95% confidence interval runs from .39 to 1.02. Because the interval reaches 1, I cannot rule out that the two factors are the same thing. A second check supports this: the square root of the operational factor's AVE is only about .38, well below the .70 correlation, which fails the Fornell-Larcker comparison (Fornell and Larcker 1981). The employee factor's square root of AVE (about .80) is above .70, but both factors need to pass. **The model does not show discriminant validity.**
+
+# Alternative Model: Flipped Q10, Q11, and Q12
+
+This is an explicitly labeled alternative model, estimated alongside the original and not as a replacement. The only change is the coding direction of Q10, Q11, and Q12 (q10r, q11r, q12r), which is documented above. No items were removed and no error covariances were added.
+
+```{r}
+#| label: fit-alt
+model_alt <- '
+  Employee_Proficiencies    =~ q3 + q4 + q5 + q6
+  Operational_Effectiveness =~ q9r + q10r + q11r + q12r + q31 + q32 + q33 + q34
+'
+fit_alt <- cfa(model_alt, data = d, estimator = "MLR", missing = "fiml")
+```
+
+```{r}
+#| label: tbl-compare
+#| tbl-cap: "Fit comparison: original model and alternative model"
+fm2 <- c("chisq","df","cfi","tli","rmsea","rmsea.ci.lower","rmsea.ci.upper","srmr","aic","bic")
+
+bind_rows(
+  fitMeasures(fit, fm2)     |> round(3) |> as.list() |> as_tibble() |> mutate(model = "Original", .before = 1),
+  fitMeasures(fit_alt, fm2) |> round(3) |> as.list() |> as_tibble() |> mutate(model = "Alternative (Q10 to Q12 flipped)", .before = 1)
+) |>
+  gt()
+```
+
+```{r}
+#| label: tbl-loadings-alt
+#| tbl-cap: "Standardized loadings, alternative model"
+standardizedSolution(fit_alt) |>
+  filter(op == "=~") |>
+  transmute(factor = lhs, item = rhs, loading = round(est.std, 3),
+            se = round(se, 3), p = round(pvalue, 3)) |>
+  gt()
+```
+
+The two models have **identical fit** (χ², CFI, TLI, RMSEA, SRMR, AIC, and BIC are all the same). Flipping an item only changes the sign of its loading, not how well the model reproduces the data. In the alternative model, q10r, q11r, and q12r load positively (.43, .31, .30), the same sizes as before, so the negative signs in the original model were only a matter of coding. The alternative is easier to read, but it does not repair the weak loadings, the low CR and AVE, or the poor fit. Because the two are statistically equivalent, the choice between them is about clarity for the reader, not evidence.
+
+```{r}
+#| label: tbl-cr-ave-alt
+#| tbl-cap: "CR and AVE, alternative model"
+standardizedSolution(fit_alt) |>
+  filter(op == "=~") |>
+  group_by(factor = lhs) |>
+  summarise(AVE = round(mean(est.std^2), 2),
+            CR  = round(sum(est.std)^2 / (sum(est.std)^2 + sum(1 - est.std^2)), 2)) |>
+  gt()
+```
+
+## Modification indices (diagnostic only)
+
+```{r}
+#| label: tbl-modindices
+#| tbl-cap: "Largest modification indices, alternative model (diagnostic only)"
+modindices(fit_alt, sort = TRUE, maximum.number = 8) |>
+  select(lhs, op, rhs, mi, epc) |>
+  mutate(across(c(mi, epc), \(x) round(x, 2))) |>
+  gt()
+```
+
+The largest indices point to error covariances between items with similar content, such as Q3 with Q4 (both employee items) and Q32 with Q34 (both about loan applications), and to a possible cross-loading of Q6 on the operational factor. I did not add any of these. A modification index is a diagnostic, and the assignment asks that I not add correlated errors or remove items just to improve fit. Doing so without a theoretical reason risks overfitting this sample. Any such change would need to be justified by the content of the items and tested on new data.
+
+# Interpretation and Conclusion
+
+**Is the model ready for a structural model? No, not as it stands.** Fit is poor (CFI .82, TLI .77, RMSEA .104), the operational items load weakly, and the two factors cannot be statistically separated.
+
+- **Strongest evidence supporting the model:** the employee proficiencies factor. Its four loadings are strong (.74 to .91), CR is .87, and AVE is .64, so it measures one clear construct.
+- **Most important limitation:** the operational effectiveness factor. Its CR (.55) and AVE (.14) fall far below the cutoffs, and the factor correlation of .70 with an interval reaching 1.02 means it is not clearly distinct from employee proficiencies. This fits what the earlier factor analysis showed for Q31 to Q34, where only Q32 loaded strongly.
+- **Qualification needed:** the operational factor. Part of the problem is the mix of response formats, including Q11, a yes or no item that nearly everyone answered yes, and Q9r, which takes only two values. These items provide little variation to measure differences between members.
+- **Before testing structural hypotheses:** clarify and document the coding direction of Q9 to Q12 so a reader does not mistake a negative loading for an unfavorable attitude. Then reconsider the operational factor. One option is to analyze the strongest items (such as Q32 and Q33) separately instead of as one factor. Any revision should be justified by theory, reported as a labeled alternative, and compared with this model.
+
+# References {.unnumbered}
+
+Byrne, Barbara M. 2016. *Structural Equation Modeling with AMOS: Basic Concepts, Applications, and Programming*. 3rd ed. New York: Routledge.
+
+Fornell, Claes, and David F. Larcker. 1981. "Evaluating Structural Equation Models with Unobservable Variables and Measurement Error." *Journal of Marketing Research* 18 (1): 39 to 50.
+
+Hair, Joseph F., William C. Black, Barry J. Babin, and Rolph E. Anderson. 2019. *Multivariate Data Analysis*. 8th ed. Andover: Cengage.
+
+Hu, Li-tze, and Peter M. Bentler. 1999. "Cutoff Criteria for Fit Indexes in Covariance Structure Analysis." *Structural Equation Modeling* 6 (1): 1 to 55.
+
+Rosseel, Yves. 2012. "lavaan: An R Package for Structural Equation Modeling." *Journal of Statistical Software* 48 (2): 1 to 36.
+
+# Appendix: Reproducibility and Publication Links {.unnumbered}
+
+- [GitHub Repository](https://github.com/MichelleeeDiazzz/REPO-NAME)
+- [GitHub Pages Report](https://michelleeediazzz.github.io/REPO-NAME/)
